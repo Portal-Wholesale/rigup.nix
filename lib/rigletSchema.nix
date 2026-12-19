@@ -11,8 +11,17 @@ let
   # An actual Nix path object
   actualPath = addCheck (pathWith { }) builtins.isPath;
 
-  # Anything that can become a folder in store
-  folder = addCheck (either actualPath pathInStore) lib.pathIsDirectory;
+  # Whether reading this path during evaluation would first build a derivation
+  # (import from derivation)
+  isBuildOutput =
+    x:
+    lib.any (c: c ? outputs || c.allOutputs or false) (
+      lib.attrValues (builtins.getContext (toString x))
+    );
+
+  # Anything that can become a folder in store. A build output is not checked
+  # here: that would build it during evaluation.
+  folder = addCheck (either actualPath pathInStore) (x: isBuildOutput x || lib.pathIsDirectory x);
 
   # A package or a single shell script file _without_ dependencies outside of pkgs.stdenv
   executable = coercedTo (addCheck actualPath lib.pathIsRegularFile) riglib.wrapScriptPath package;
@@ -74,32 +83,34 @@ let
     (addCheck remoteMcpServer (x: x ? url))
   ];
 
-  promptCommand = submodule ({config, ...}: {
-    options = {
-      template = mkOption {
-        description = "The command template itself. Can use $ARGUMENTS, $1, $2...";
-        type = str;
-      };
+  promptCommand = submodule (
+    { config, ... }: {
+      options = {
+        template = mkOption {
+          description = "The command template itself. Can use $ARGUMENTS, $1, $2...";
+          type = str;
+        };
 
-      description = mkOption {
-        description = "Short explanation of what this prompt command does. Usually shown in help or autocompletion menu in the harness";
-        type = str;
-        default = config.template;
-      };
+        description = mkOption {
+          description = "Short explanation of what this prompt command does. Usually shown in help or autocompletion menu in the harness";
+          type = str;
+          default = config.template;
+        };
 
-      readDocsFirst = mkOption {
-        description = "Add an instruction to read the riglet's doc first (if it is not eagerly disclosed and contains docs)";
-        type = bool;
-        default = true;
-      };
+        readDocsFirst = mkOption {
+          description = "Add an instruction to read the riglet's doc first (if it is not eagerly disclosed and contains docs)";
+          type = bool;
+          default = true;
+        };
 
-      useSubAgent = mkOption {
-        description = "Have a sub-agent read and run the command (`context: fork` in Claude Code, `subtask: true` in OpenCode). Support depends on harness";
-        type = bool;
-        default = false;
+        useSubAgent = mkOption {
+          description = "Have a sub-agent read and run the command (`context: fork` in Claude Code, `subtask: true` in OpenCode). Support depends on harness";
+          type = bool;
+          default = false;
+        };
       };
-    };
-  });
+    }
+  );
 in
 {
   options = {
