@@ -13,6 +13,10 @@ flake:
 #   - missingDepsIsCriticalError: Bool (true by default). Whether to tell the agent to consider any missing dependency (tool or filepath mentioned) as a critical error
 #   - manifestName: (Optional) How should the manifest file refer to itself ("RIG.md" by default)
 # Returns: file derivation
+#
+# Built without import from derivation: doc contents, tables of contents and
+# the XML are read and written by the manifest's own build, never during
+# evaluation, so evaluating a rig does not build its docs.
 {
   pkgs,
   rigName,
@@ -32,7 +36,6 @@ with pkgs.lib;
 let
   inherit (pkgs.stdenv.hostPlatform) system;
   inherit (flake.packages.${system}) extract-md-toc;
-  riglib = flake.lib.mkRiglib { inherit pkgs; };
 
   # Intent descriptions for manifest
   intentDescriptions = rigletName: {
@@ -68,6 +71,10 @@ let
       ${extract-md-toc}/bin/extract-md-toc ${if shallow then "--max-level 2" else ""} ${file} > $out
     '';
 
+  # Placeholder for a file's contents, preceded by a newline: the build
+  # replaces it (see manifestXml)
+  inlineFile = file: { "__rigupInlineFile" = file; };
+
   rigletToXml =
     rigletName: rigletMeta:
     let
@@ -86,7 +93,7 @@ let
           };
       mainDocFileInfo =
         if rigletMeta.disclosure == "eager" then
-          { fullContent = "\n${readFile mainDocFile}"; }
+          { fullContent = inlineFile mainDocFile; }
         else if
           elem rigletMeta.disclosure [
             "shallow-toc"
@@ -94,36 +101,37 @@ let
           ]
         then
           {
-            tableOfContents = "\n${
-              readFile (generateToc rigletName mainDocFile (rigletMeta.disclosure == "shallow-toc"))
-            }";
+            tableOfContents = inlineFile (
+              generateToc rigletName mainDocFile (rigletMeta.disclosure == "shallow-toc")
+            );
           }
         else
           # lazy
           { };
     in
-    if !builtins.pathExists mainDocFile then
-      throw ''
-        genManifest: ${rigletName}.meta.mainDocFile ("${rigletMeta.mainDocFile}") not found in riglet's docs
-      ''
-    else
-      {
-        "@name" = rigletName;
-        "@version" = rigletMeta.version;
-        "@intent" = rigletMeta.intent;
-        whatItContains = (intentDescriptions rigletName).${rigletMeta.intent};
-        mainDocFile = {
-          "@source" = shownMainDocFile;
-        }
-        // mainDocFileInfo;
+    {
+      "@name" = rigletName;
+      "@version" = rigletMeta.version;
+      "@intent" = rigletMeta.intent;
+      whatItContains = (intentDescriptions rigletName).${rigletMeta.intent};
+      mainDocFile = {
+        "@source" = shownMainDocFile;
       }
-      // optionalMeta
-      // (
-        let
-          warning = warningFromMeta rigletMeta;
-        in
-        optionalAttrs (warning != null) { inherit warning; }
-      );
+      // mainDocFileInfo;
+    }
+    // optionalMeta
+    // (
+      let
+        warning = warningFromMeta rigletMeta;
+      in
+      optionalAttrs (warning != null) { inherit warning; }
+    );
+
+  # Main doc files that must exist, checked by the build
+  mainDocFiles = mapAttrsToList (rigletName: rigletMeta: {
+    path = "${docRoot}/${rigletName}/${rigletMeta.mainDocFile}";
+    error = "genManifest: ${rigletName}.meta.mainDocFile (\"${rigletMeta.mainDocFile}\") not found in riglet's docs\n";
+  }) (filterAttrs (_: rigletMeta: rigletMeta.disclosure != "none") rigMeta);
 
   rigToXML = rigName: {
     rigSystem = {
@@ -137,10 +145,8 @@ let
       );
     };
   };
-in
-pkgs.writeTextFile {
-  name = manifestFileName;
-  text = ''
+
+  header = ''
     # `${manifestFileName}`
 
     Hello. The **rig** you will be using today is called "${rigName}".
@@ -196,5 +202,54 @@ pkgs.writeTextFile {
     ''}
     ## Contents of the Rig
 
-    ${readFile (riglib.toXML (rigToXML rigName))}'';
-}
+  '';
+
+  # Same XML as riglib.toXML (pkgs.formats.xml without header), with the
+  # placeholders replaced by the files' contents first
+  python = pkgs.python3.withPackages (ps: [ ps.xmltodict ]);
+  manifestXml = pkgs.writeText "genManifest.py" ''
+    import json
+    import os
+    import sys
+    import xmltodict
+
+    with open(os.environ["inputPath"], "r") as f:
+        spec = json.load(f)
+
+    for doc in spec["mainDocFiles"]:
+        if not os.path.exists(doc["path"]):
+            sys.stderr.write(doc["error"])
+            sys.exit(1)
+
+    def inline(value):
+        if isinstance(value, dict):
+            if list(value) == ["__rigupInlineFile"]:
+                with open(value["__rigupInlineFile"], "r", encoding="utf-8", newline="") as f:
+                    return "\n" + f.read()
+            return {k: inline(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [inline(v) for v in value]
+        return value
+
+    print(xmltodict.unparse(inline(spec["xml"]), full_document=False, pretty=True, indent=" " * 2))
+  '';
+in
+pkgs.runCommandLocal manifestFileName
+  {
+    inherit header;
+    input = builtins.toJSON {
+      inherit mainDocFiles;
+      xml = rigToXML rigName;
+    };
+    passAsFile = [
+      "header"
+      "input"
+    ];
+    nativeBuildInputs = [ pkgs.libxml2 ];
+  }
+  ''
+    ${python}/bin/python3 ${manifestXml} > "$TMPDIR/local.xml"
+    # As pkgs.formats.xml checks its output
+    xmllint "$TMPDIR/local.xml" > /dev/null
+    cat "$headerPath" "$TMPDIR/local.xml" > "$out"
+  ''
